@@ -559,3 +559,4 @@ Fork commits without an upstream PR: fixes, security and dependency work. Fork t
 | fix(http-bridge): deliver a request's own terminal past the cooldown check | - | bug found in production or review |
 | chore(release): 1.25.0-fork.3 | - | fork release version |
 | fix(http-bridge): rebind the operation of a context-overflow retry | - | bug found in production or review |
+| fix(docker): upgrade libzstd1 in the runtime image | - | security gate |
