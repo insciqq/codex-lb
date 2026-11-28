@@ -10105,6 +10105,40 @@ Reporting a local reset MUST remain account-health neutral for anchored
 - **AND** the message does not contain `Upstream websocket closed`
 - **AND** the settlement does not mark the account unhealthy
 
+### Requirement: Context-overflow fresh-turn retry restarts its durable operation
+
+When a soft-key HTTP-bridge continuation fails with `context_length_exceeded`
+and the bridge retries it as a fresh turn without `previous_response_id`, the
+retry MUST keep the durable operation identity of the failed attempt and MUST
+rebind that operation before it sends: the operation returns to `submitted`
+under the current owner, and the failed attempt's transcript and recorded
+terminal are discarded, so the retry records a transcript of its own. The
+retry MAY move to another account, except when its input references files
+pinned to an account: it MUST then be admitted with that account as
+`preferred_account_id` and with preferred-account fallback disabled, and a
+reconnect of the retry itself MUST stay on that account.
+
+#### Scenario: an overflow retry replaces the failed attempt's transcript
+
+- **GIVEN** a soft-key continuation was registered as a durable operation
+- **AND** upstream rejected it with `context_length_exceeded` before any output
+- **WHEN** the bridge retries it as a fresh turn on the same account and the
+  retry completes
+- **THEN** the retry is sent under the same operation identity
+- **AND** the operation's transcript holds the retry's events and terminal,
+  not the failed attempt's error
+- **AND** an identical reconnect is answered from that transcript
+
+#### Scenario: an overflow retry stays on the file owner
+
+- **GIVEN** a soft-key continuation references a file pinned to account A
+- **AND** A rejects it with `context_length_exceeded`
+- **WHEN** the bridge retries it as a fresh turn
+- **THEN** the retry is admitted with A as the preferred account and without
+  fallback to another account
+- **AND** when the retry's socket closes before its send, the reconnect stays
+  on A
+
 ### Requirement: Verified same-owner stale-anchor replacement remains owner-bound
 
 When an HTTP-bridge continuation has a verified, prefix-safe full resend that
