@@ -4088,7 +4088,9 @@ class _HTTPBridgeStreamingMixin:
                 retry_payload = _http_bridge_payload_without_previous_response_id(untrimmed_effective_payload)
                 retry_previous_response_id = None
                 retry_request_stage = "context_overflow_recover"
-                retry_preferred_account_id = None
+                # Dropping the anchor frees the account choice, but the body
+                # still names files only their owner account can read.
+                retry_preferred_account_id = rewritten_file_account_id if file_required_preferred_account else None
                 allow_previous_response_recovery_rebind = False
             elif should_rollover_after_context_overflow:
                 _log_http_bridge_event(
@@ -4447,10 +4449,15 @@ class _HTTPBridgeStreamingMixin:
                     request_state.proxy_injected_anchor_had_full_resend_payload
                     and retry_request_state.proxy_injected_previous_response_id
                 )
-                if local_previous_response_recovery:
+                if local_previous_response_recovery or (
+                    recovery_path == "context_overflow_fresh_turn" and request_state.operation_registered
+                ):
                     # The prior response.failed/error made the operation
                     # terminal. Re-enter record_operation so its owner fence
-                    # atomically moves it back to submitted before send.
+                    # atomically moves it back to submitted before send and
+                    # starts a fresh transcript; the anchor-free overflow retry
+                    # would otherwise skip registration and send under the
+                    # failed attempt's recorded terminal.
                     retry_request_state.operation_rebind_required = True
                 retry_request_state.enforce_openai_sdk_contract = enforce_openai_sdk_contract
                 retry_request_state.affinity_observation = AffinityObservation.retaining_source(

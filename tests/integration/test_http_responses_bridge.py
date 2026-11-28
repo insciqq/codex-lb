@@ -21067,3 +21067,146 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
     assert len(upstreams) == 1
     assert "reason=smart_single_turn" in caplog.text
     assert "reason=smart_history" in caplog.text
+
+
+async def _install_context_overflow_recovery_bridge(
+    async_client,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    move_unpinned_retry: bool,
+) -> SimpleNamespace:
+    """Seed a soft-key turn on account A, then make A's next send overflow.
+
+    Context-overflow recovery opens a second upstream socket. Selection keeps A
+    for the seed and for any request that names a preferred account. With
+    ``move_unpinned_retry`` a later request without one moves to B.
+    """
+
+    _install_bridge_settings(monkeypatch, enabled=True)
+    first = await _get_account(await _import_account(async_client, "acc_overflow_owner", "overflow-owner@example.com"))
+    second = await _get_account(await _import_account(async_client, "acc_overflow_other", "overflow-other@example.com"))
+    origin = _FakeBridgeUpstreamWebSocket("resp_origin")
+    retry = _FakeBridgeUpstreamWebSocket("resp_retry")
+    connect_account_ids, _ = _install_two_account_bridge_failover(
+        monkeypatch,
+        first_account=first,
+        second_account=second,
+        upstreams=[origin, retry],
+    )
+    service = get_proxy_service_for_app(async_client._transport.app)
+
+    async def select_account(deadline, **kwargs):
+        del deadline
+        moved = move_unpinned_retry and bool(connect_account_ids) and kwargs.get("preferred_account_id") is None
+        return AccountSelection(account=second if moved else first, error_message=None, error_code=None)
+
+    monkeypatch.setattr(service, "_select_account_with_budget", select_account)
+
+    base = {"model": "gpt-5.1", "input": "seed", "prompt_cache_key": "overflow-recovery-cache"}
+    seed = await async_client.post("/v1/responses", json=base)
+    assert seed.status_code == 200, seed.text
+
+    async def overflow(text: str) -> None:
+        origin.sent_text.append(text)
+        await origin._messages.put(
+            _FakeUpstreamMessage(
+                "text",
+                text=json.dumps(
+                    {
+                        "type": "error",
+                        "status": 400,
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "context_length_exceeded",
+                            "message": "Your input exceeds the context window of this model.",
+                        },
+                    }
+                ),
+            )
+        )
+
+    monkeypatch.setattr(origin, "send_text", overflow)
+    return SimpleNamespace(
+        service=service,
+        first=first,
+        second=second,
+        origin=origin,
+        retry=retry,
+        connect_account_ids=connect_account_ids,
+        turn={**base, "input": "continue", "previous_response_id": seed.json()["id"]},
+    )
+
+
+async def _context_overflow_retry_transcript(bridge: SimpleNamespace) -> str:
+    operation_ids = [
+        json.loads(text)["client_metadata"]["codex_lb_operation_id"]
+        for text in (bridge.origin.sent_text[-1], bridge.retry.sent_text[0])
+    ]
+    assert operation_ids[0] == operation_ids[1]
+    batcher = bridge.service._http_bridge_operation_event_batcher
+    await asyncio.wait_for(
+        asyncio.gather(*tuple(batcher._terminal_finalize_tasks)),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    events = await bridge.service._durable_bridge.get_operation_events(operation_id=operation_ids[0])
+    return "".join(events)
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_context_overflow_retry_rebinds_failed_operation(
+    async_client,
+    monkeypatch,
+):
+    bridge = await _install_context_overflow_recovery_bridge(async_client, monkeypatch, move_unpinned_retry=False)
+
+    recovered = await async_client.post("/v1/responses", json=bridge.turn)
+
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["id"] == "resp_retry_1"
+    transcript = await _context_overflow_retry_transcript(bridge)
+    # The retry starts a fresh transcript: the failed attempt's error is gone
+    # and the retry's own terminal is recorded.
+    assert "context_length_exceeded" not in transcript
+    assert "response.completed" in transcript
+    assert "resp_retry_1" in transcript
+
+    reconnect = await async_client.post("/v1/responses", json=bridge.turn)
+
+    assert reconnect.status_code == 200, reconnect.text
+    assert reconnect.json()["id"] == "resp_retry_1"
+    assert len(bridge.retry.sent_text) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("file_pinned", [False, True])
+async def test_v1_responses_http_bridge_context_overflow_retry_keeps_file_owner(
+    async_client,
+    monkeypatch,
+    file_pinned,
+):
+    bridge = await _install_context_overflow_recovery_bridge(async_client, monkeypatch, move_unpinned_retry=True)
+    turn = bridge.turn
+    if file_pinned:
+        await bridge.service._pin_file_account("file_overflow_owner", bridge.first.id)
+        turn = {
+            **turn,
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "continue"},
+                        {"type": "input_file", "file_id": "file_overflow_owner"},
+                    ],
+                }
+            ],
+        }
+
+    recovered = await async_client.post("/v1/responses", json=turn)
+
+    assert recovered.status_code == 200, recovered.text
+    # An unpinned retry may still move; a file pinned to A never leaves A.
+    retry_account = bridge.first if file_pinned else bridge.second
+    assert bridge.connect_account_ids == [bridge.first.chatgpt_account_id, retry_account.chatgpt_account_id]
+    transcript = await _context_overflow_retry_transcript(bridge)
+    assert "context_length_exceeded" not in transcript
+    assert "response.completed" in transcript
